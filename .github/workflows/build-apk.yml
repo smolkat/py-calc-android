@@ -1,0 +1,165 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Run Python Unit Tests
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest kivy==2.3.2
+
+      - name: Run pytest
+        run: pytest -v
+
+  build-apk:
+    name: Build Android APK (Buildozer)
+    needs: test
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git zip unzip openjdk-17-jdk autoconf libtool libltdl-dev pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            cmake libffi-dev libssl-dev automake build-essential ccache lld
+
+      - name: Install Buildozer and Cython
+        run: |
+          python -m pip install --upgrade pip
+          pip install buildozer==1.6.0 cython==0.29.36 setuptools
+          python - <<'EOF'
+          import pathlib
+          import buildozer.targets.android as android_target
+
+          target_path = pathlib.Path(android_target.__file__)
+          src = target_path.read_text(encoding="utf-8")
+          old = "build_tools_versions.append(parse(version))"
+          new = (
+              "v = parse(version)\n"
+              "            if not v.is_prerelease:\n"
+              "                build_tools_versions.append(v)"
+          )
+          assert old in src, f"Expected pattern not found in {target_path}"
+          target_path.write_text(src.replace(old, new, 1), encoding="utf-8")
+          EOF
+
+      - name: Cache Buildozer SDK/NDK and platform builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-v3-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'requirements.txt', '.github/workflows/build-apk.yml') }}
+          restore-keys: |
+            buildozer-v3-${{ runner.os }}-
+
+      - name: Prepare patched python-for-android
+        run: |
+          rm -rf /tmp/p4a
+          git clone --depth 1 --branch master https://github.com/kivy/python-for-android.git /tmp/p4a
+          python - <<'EOF'
+          import pathlib
+
+          build_py = pathlib.Path("/tmp/p4a/pythonforandroid/build.py")
+          src = build_py.read_text(encoding="utf-8")
+
+          old_venv = "shprint(host_python, '-m', 'venv', 'venv')"
+          new_venv = "shprint(host_python, '-m', 'venv', '--clear', 'venv')"
+          assert old_venv in src, "Expected venv call not found in p4a build.py"
+          src = src.replace(old_venv, new_venv, 1)
+
+          old_pypath = '        base_env["PYTHONPATH"] = ctx.get_site_packages_dir(arch)\n'
+          assert old_pypath in src, "Expected base_env PYTHONPATH line not found in p4a build.py"
+          src = src.replace(old_pypath, '        base_env.pop("PYTHONPATH", None)\n', 1)
+
+          old_env_pypath = '        env["PYTHONPATH"] += ":" + ctx.get_site_packages_dir(arch)\n'
+          new_env_pypath = (
+              '        prev_pypath = env.get("PYTHONPATH", "")\n'
+              '        env["PYTHONPATH"] = (\n'
+              '            prev_pypath + ":" + ctx.get_site_packages_dir(arch)\n'
+              '            if prev_pypath else ctx.get_site_packages_dir(arch)\n'
+              '        )\n'
+          )
+          assert old_env_pypath in src, "Expected env PYTHONPATH line not found in p4a build.py"
+          src = src.replace(old_env_pypath, new_env_pypath, 1)
+
+          old_pip_install = (
+              '            shprint(sh.bash, \'-c\', (\n'
+              '                "venv/bin/pip " +\n'
+              '                "install -v --target \'{0}\' --no-deps -r requirements.txt"\n'
+              '            ).format(ctx.get_site_packages_dir(arch).replace("\'", "\'\\"\'\\"\'")),\n'
+              '                    _env=copy.copy(env))'
+          )
+          new_pip_install = (
+              '            plat_flags = " ".join(\n'
+              '                f"--platform={tag}"\n'
+              '                for tag in PyProjectRecipe.get_wheel_platform_tags(arch.arch, ctx)\n'
+              '            )\n'
+              '            try:\n'
+              '                py_ver_flag = f"--python-version {Recipe.get_recipe(\'hostpython3\', ctx).version}"\n'
+              '            except Exception:\n'
+              '                py_ver_flag = f"--python-version {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"\n'
+              '            shprint(sh.bash, \'-c\', (\n'
+              '                "venv/bin/pip " +\n'
+              '                "install -v --target \'{0}\' --no-deps --only-binary=:all: " +\n'
+              '                f"{plat_flags} {py_ver_flag} -r requirements.txt"\n'
+              '            ).format(ctx.get_site_packages_dir(arch).replace("\'", "\'\\"\'\\"\'")),\n'
+              '                    _env=copy.copy(env))'
+          )
+          assert old_pip_install in src, "Expected pip install block not found in p4a build.py"
+          src = src.replace(old_pip_install, new_pip_install, 1)
+
+          build_py.write_text(src, encoding="utf-8")
+
+          spec = pathlib.Path("buildozer.spec")
+          spec_txt = spec.read_text(encoding="utf-8")
+          assert "[buildozer]" in spec_txt
+          spec.write_text(
+              spec_txt.replace("[buildozer]", "p4a.source_dir = /tmp/p4a\n\n[buildozer]", 1),
+              encoding="utf-8",
+          )
+          EOF
+
+      - name: Build debug APK with Buildozer
+        run: yes | buildozer -v android debug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pycalc-android-debug-apk
+          path: bin/*.apk
+          if-no-files-found: error
